@@ -18,15 +18,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 
-CONTRACT_VERSION = "1.3.11"
+CONTRACT_VERSION = "1.3.12"
 CONTRACT_METADATA = {
     "contract_version": CONTRACT_VERSION,
     "schema_version": 2,
     "fixture_version": 2,
-    "catalog_revision": 29,
+    "catalog_revision": 30,
 }
 CONTRACT_CONSUMER_LOCK_SHA256 = (
-    "a8b59d9678f5317308fc1150e7cb6aecc812edec617cfd47b8126595d9efa03c"
+    "8938a3c4464053a789221536a226920ddd8bba98515acb1526db18d302f54944"
 )
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "crates" / "vv-llm" / "contract" / f"v{CONTRACT_VERSION}"
