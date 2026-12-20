@@ -23,10 +23,10 @@ CONTRACT_METADATA = {
     "contract_version": CONTRACT_VERSION,
     "schema_version": 2,
     "fixture_version": 2,
-    "catalog_revision": 31,
+    "catalog_revision": 32,
 }
 CONTRACT_CONSUMER_LOCK_SHA256 = (
-    "d1d63c2b305aab540c320e55e4a9cacd46c5231a67d306f40bb5c034fdd328b3"
+    "262cce119c046241d12eadf2ef6349769c2a534a7167d8e5c3a4431c87819f17"
 )
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "crates" / "vv-llm" / "contract" / f"v{CONTRACT_VERSION}"

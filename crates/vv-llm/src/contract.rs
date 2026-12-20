@@ -11,10 +11,10 @@ pub const CONTRACT_SCHEMA_VERSION: u32 = 2;
 /// Version of the deterministic protocol/settings fixtures in this release.
 pub const CONTRACT_FIXTURE_VERSION: u32 = 2;
 /// Revision of the default model catalog in this release.
-pub const CONTRACT_CATALOG_REVISION: u32 = 31;
+pub const CONTRACT_CATALOG_REVISION: u32 = 32;
 /// SHA-256 pin for the exact consumer lock embedded in this crate.
 pub const CONTRACT_CONSUMER_LOCK_SHA256: &str =
-    "d1d63c2b305aab540c320e55e4a9cacd46c5231a67d306f40bb5c034fdd328b3";
+    "262cce119c046241d12eadf2ef6349769c2a534a7167d8e5c3a4431c87819f17";
 
 /// A compact, provider-neutral description of the vendored contract release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
