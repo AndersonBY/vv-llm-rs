@@ -6,8 +6,12 @@ Universal LLM client layer for Rust. One typed API for chat, streaming, embeddin
 
 ```toml
 [dependencies]
-vv-llm = "0.8.15"
+vv-llm = "0.9.0"
 ```
+
+Chat sends the full conversation without counting or trimming. OpenAI-compatible endpoints keep their default output limit unless you set one. For OpenAI reasoning models the client maps `max_tokens` to `max_completion_tokens`. Native Anthropic Messages uses the configured or catalog output limit. Supply `max_tokens` for a custom model without one.
+
+For local BPE counting, enable `vv-llm = { version = "0.9.0", features = ["tokenizers"] }`. Local counts for other model families are estimates. `cutoff_messages` is an explicit text-only helper. It preserves the system message and rejects tool and image histories. Remote counting works without the feature and reports errors directly.
 
 The crate is published on crates.io as `vv-llm`; Rust code imports it as `vv_llm`. For local development in this repository, use `vv-llm = { path = "crates/vv-llm" }`.
 
@@ -221,7 +225,7 @@ while let Some(delta) = stream.next().await {
 }
 ```
 
-OpenAI-compatible streams normalize content, tool calls, usage chunks, and tagged reasoning such as `<think>...</think>` or Gemini `<thought>...</thought>`. Anthropic Bedrock streams normalize text, tool use, reasoning, and usage events. The direct Anthropic SDK path currently exposes text streaming only because the upstream Rust crate does not expose tool/thinking stream request fields.
+OpenAI-compatible streams normalize content, tool calls, usage chunks, and tagged reasoning such as `<think>...</think>` or Gemini `<thought>...</thought>`. Anthropic Bedrock streams normalize text, tool use, reasoning, and usage events. Direct Anthropic requests share one HTTP client for text, tools and streaming.
 
 For OpenAI-compatible clients, `create_stream` always sends `stream: true`. When `ChatRequestOptions::stream_options` is not provided, it also sends `{"include_usage": true}` so providers that require an explicit opt-in can return the final usage chunk. Caller-provided `stream_options`, including `{"include_usage": false}`, are preserved unchanged. This default does not affect non-streaming requests or other provider adapters.
 
@@ -428,7 +432,7 @@ Anthropic Bedrock endpoints are configured with `endpoint_type: "anthropic_bedro
 - **Multimodal messages** — text and image parts for supported providers
 - **Vertex authentication** — Google access-token exchange with in-process cache
 - **Retrieval clients** — OpenAI-compatible embeddings and custom JSON rerank
-- **Token counting** — local tiktoken fallback plus settings-aware token server/provider tokenizer calls
+- **Token counting** — optional local encoding or explicit counting via server and provider APIs
 - **Typed errors** — configuration, provider, HTTP, serialization, model, and endpoint errors
 - **Versioned middleware** — stable `v1` request, response, stream-start, and error hooks
 - **Retry executor** — classified transient retry with backoff, jitter, `Retry-After`, and total deadline
@@ -454,7 +458,7 @@ use vv_llm::utilities::{
 |---|---|
 | `normalize_text_messages` | Merge adjacent same-role text messages without merging images or tool data |
 | `count_tokens` | Count tokens with supported model tokenizers |
-| `count_tokens_with_settings` | Prefer configured token server and provider tokenizer endpoints, then fall back locally |
+| `count_tokens_with_settings` | Use the configured token server or provider. Remote errors propagate |
 | `count_message_tokens` | Count formatted text, image placeholders, and tools for chat requests |
 | `parse_retry_after` | Parse `retry-after-ms` or numeric/HTTP-date `Retry-After` into a `Duration` |
 | `RetryPolicy` | Backoff, jitter, configurable retryable classification, and total-deadline policy |

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 - 2026-12-23
+
+- Reuse Anthropic HTTP and Bedrock clients. Preserve context errors and cache usage for plain Messages requests, including UTF-8 split across stream chunks.
+- Use configured or catalog output limits for native Anthropic Messages. Custom models without a limit require `max_tokens`. Map explicit OpenAI reasoning limits to `max_completion_tokens`.
+- Cache the Decision model catalog and keep settings overrides independent.
+- Move local BPE support behind `tokenizers`. Propagate remote counting failures and trim explicit text histories on token boundaries without splitting Unicode scalars.
+
 ## 0.8.15 - 2026-12-22
 
 - Add `qwen4-max` and `qwen4-35b-a3b` through shared contract 1.3.14 (catalog revision 33).

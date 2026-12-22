@@ -160,7 +160,7 @@ feature replacement for the Python package. Keep these boundaries explicit:
 | Chat providers | Native sync/async adapters for 16 named backends, plus Azure/Vertex/Bedrock deployments | Async clients; named OpenAI-compatible backends share one adapter, with native Anthropic, Bedrock, and Vertex paths | Provider-specific Python quirks are not automatically present in generic Rust routing; Azure metadata parses but has no dedicated Rust wire adapter |
 | Embedding/rerank | Sync and async OpenAI, Cohere, Jina, Voyage, SiliconFlow, Local, and custom mapping paths | Async OpenAI-compatible embeddings and custom JSON HTTP rerank | No Rust sync facade or dedicated Cohere/Voyage embedding protocol adapter |
 | Rate limiting | Active memory, Redis, and DiskCache RPM/TPM limiters (optional extras) | Parses endpoint/global RPM/TPM settings but does not enforce a local/distributed limiter | Rust retry handling of 429/`Retry-After` is not rate-limit enforcement |
-| Token counting | Local model tokenizers, provider/token-server fallback, and optional FastAPI token server | Local `tiktoken-rs`, configured token-server/provider-tokenizer fallback, no bundled server executable | Rust consumes a token server; it does not ship the Python FastAPI server |
+| Token counting | Local model tokenizers, provider/token-server fallback, and optional FastAPI token server | Optional `tiktoken-rs`, configured token-server/provider APIs, no bundled server executable | Rust consumes a token server; it does not ship the Python FastAPI server |
 | Settings | Shared `backends`/retrieval fields | Shared `backends`/retrieval fields, string/object bindings, and transport metadata | The JSON shape is shared; runtime-specific loading remains independent |
 | Contract artifacts | Vendored `vv-llm-contract` 1.3.14 schemas, fixtures, catalog, and lock | Vendored same release with lock SHA pin and compile-time catalog/fixture use | JSON wire semantics are shared; runtime orchestration remains language-specific |
 
@@ -205,7 +205,7 @@ Utilities are deliberately small:
 
 - `normalize_text_messages` merges adjacent text-only messages with the same role and metadata.
 - `count_tokens` uses `tiktoken-rs` for supported OpenAI-family encodings and falls back deterministically for unknown models.
-- `count_tokens_with_settings` matches the Python utility behavior by preferring a configured token server, then provider tokenizer endpoints for providers that expose one, then local fallback.
+- `count_tokens_with_settings` matches the Python utility behavior by preferring a configured token server, then provider tokenizer endpoints when configured. Remote errors propagate. Local BPE counting requires the `tokenizers` feature. Chat never invokes these utilities.
 - `count_message_tokens`, `calculate_image_tokens`, and `cutoff_messages` mirror the Python chat request sizing helpers.
 - `parse_retry_after` accepts provider `retry-after-ms` plus numeric or HTTP-date `Retry-After`; `RetryPolicy` and `execute_with_retry` consume the classified hint with exponential backoff, jitter, and an optional total deadline.
 

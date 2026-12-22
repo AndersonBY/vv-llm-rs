@@ -52,6 +52,7 @@ pub struct OpenAiCompatibleChatClient {
     capabilities: Option<ModelCapabilities>,
     capability_policy: CapabilityPolicy,
     http: reqwest::Client,
+    backend: Option<crate::BackendType>,
 }
 
 impl OpenAiCompatibleChatClient {
@@ -85,7 +86,13 @@ impl OpenAiCompatibleChatClient {
             capabilities: None,
             capability_policy: CapabilityPolicy::Warn,
             http: reqwest::Client::new(),
+            backend: None,
         }
+    }
+
+    pub(super) fn with_backend(mut self, backend: crate::BackendType) -> Self {
+        self.backend = Some(backend);
+        self
     }
 
     pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
@@ -105,17 +112,40 @@ impl OpenAiCompatibleChatClient {
             &request.model
         };
         let body = reasoning::resolve_body(request, "chat")?;
-        reasoning::validate_body(
-            &body,
-            model,
-            "chat",
-            &reasoning::model_capabilities(model, &self.model, self.capabilities.as_ref()),
-            self.capability_policy,
-        )?;
+        let capabilities =
+            reasoning::model_capabilities(model, &self.model, self.capabilities.as_ref());
+        reasoning::validate_body(&body, model, "chat", &capabilities, self.capability_policy)?;
         let openai_request = self.to_openai_request(request)?;
         let mut json = serde_json::to_value(openai_request)?;
         merge_openai_request_extensions(&mut json, request);
         merge_extra_body(&mut json, &body);
+        if let Some(fields) = json.as_object_mut() {
+            if fields.contains_key("max_completion_tokens") {
+                fields.remove("max_tokens");
+            } else if fields.contains_key("max_tokens") {
+                let id = model.strip_prefix("openai/").unwrap_or(model);
+                let catalog = crate::defaults::catalog_model(crate::BackendType::OpenAI, id);
+                let openai = self.backend.map_or(catalog.is_some(), |backend| {
+                    backend == crate::BackendType::OpenAI
+                });
+                let uses_completion = |caps: &crate::ModelCapabilities| {
+                    caps.reasoning_efforts.is_some()
+                        || matches!(
+                            caps.thinking,
+                            crate::ThinkingCapability::Configurable
+                                | crate::ThinkingCapability::AlwaysEnabled
+                        )
+                };
+                if openai
+                    && (uses_completion(&capabilities)
+                        || catalog.is_some_and(|m| uses_completion(&m.capabilities())))
+                {
+                    if let Some(limit) = fields.remove("max_tokens") {
+                        fields.insert("max_completion_tokens".into(), limit);
+                    }
+                }
+            }
+        }
         reasoning::normalize_gemini_body(model, &mut json)?;
         Ok(json)
     }

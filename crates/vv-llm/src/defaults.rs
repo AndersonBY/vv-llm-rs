@@ -20,6 +20,19 @@ fn default_chat_catalog() -> &'static DefaultChatCatalog {
     })
 }
 
+pub(crate) fn catalog_model(
+    backend: BackendType,
+    model: &str,
+) -> Option<&'static crate::ModelConfig> {
+    let models = &default_chat_catalog()
+        .backends
+        .get(backend.as_str())?
+        .models;
+    models
+        .get(model)
+        .or_else(|| models.values().find(|entry| entry.id == model))
+}
+
 pub(crate) fn default_model_capabilities(model: &str) -> ModelCapabilities {
     default_chat_catalog()
         .backends
@@ -43,17 +56,22 @@ pub fn default_chat_model(backend: BackendType) -> Option<&'static str> {
 
 /// Decision models are selected from the same pinned source catalog.
 pub fn default_decision_backends() -> HashMap<String, BackendConfig> {
-    default_chat_backends()
-        .into_iter()
-        .filter_map(|(name, mut backend)| {
-            backend.models.retain(|_, model| {
-                model
-                    .capabilities()
-                    .decision_types
-                    .as_ref()
-                    .is_some_and(|types| !types.is_empty())
-            });
-            (!backend.models.is_empty()).then_some((name, backend))
+    static DECISIONS: OnceLock<HashMap<String, BackendConfig>> = OnceLock::new();
+    DECISIONS
+        .get_or_init(|| {
+            default_chat_backends()
+                .into_iter()
+                .filter_map(|(name, mut backend)| {
+                    backend.models.retain(|_, model| {
+                        model
+                            .capabilities()
+                            .decision_types
+                            .as_ref()
+                            .is_some_and(|types| !types.is_empty())
+                    });
+                    (!backend.models.is_empty()).then_some((name, backend))
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }

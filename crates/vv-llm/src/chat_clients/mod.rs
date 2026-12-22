@@ -46,6 +46,7 @@ pub fn create_chat_client(
         api_base.into(),
         api_key.into(),
         None,
+        None,
         CapabilityPolicy::Warn,
     )
 }
@@ -56,12 +57,16 @@ fn create_configured_chat_client(
     api_base: String,
     api_key: String,
     capabilities: Option<ModelCapabilities>,
+    max_output_tokens: Option<u32>,
     policy: CapabilityPolicy,
 ) -> Box<dyn ChatClient> {
     match backend {
         BackendType::Anthropic => {
             let mut client =
                 AnthropicChatClient::new(model, api_base, api_key).with_capability_policy(policy);
+            if let Some(limit) = max_output_tokens {
+                client = client.with_max_output_tokens(limit);
+            }
             if let Some(capabilities) = capabilities {
                 client = client.with_capabilities(capabilities);
             }
@@ -73,7 +78,7 @@ fn create_configured_chat_client(
             } else {
                 OpenAiCompatibleChatClient::new(model, api_base, api_key)
             };
-            client = client.with_capability_policy(policy);
+            client = client.with_backend(backend).with_capability_policy(policy);
             if let Some(capabilities) = capabilities {
                 client = client.with_capabilities(capabilities);
             }
@@ -163,6 +168,7 @@ pub fn create_chat_client_from_resolved_with_policy(
             api_base,
             api_key,
             Some(capabilities),
+            resolved.model.max_output_tokens,
             policy,
         ),
         max_image_dimension,

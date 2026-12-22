@@ -47,7 +47,7 @@ Used for direct Anthropic Messages API.
 
 Implementation notes:
 
-- Uses the `anthropic` Rust SDK.
+- Uses one reqwest client per adapter. The previous SDK path did not preserve structured HTTP failures and complete streaming usage on plain requests. All direct requests now use the same Messages mapping.
 - Extracts system messages into the Anthropic system prompt field.
 - Maps text and image data URL content into Anthropic message content.
 - Maps explicit `reasoning_effort` to `output_config.effort` on the JSON request path, preserving sibling fields and rejecting conflicting controls.
@@ -55,11 +55,11 @@ Implementation notes:
 - `ThinkingPreference` is normalized into that existing field before the adapter runs.
 - Maps non-streaming text responses, input/output usage, cache reads, cache creation, and raw usage into `ChatResponse`.
 - Accumulates direct JSON stream usage across `message_start` and `message_delta`, retaining initial input/cache values with the final output count.
-- Requests with tools, tool choice, thinking, reasoning effort, extra body, or text cache controls use the direct JSON transport. Its streamed tool starts and argument fragments preserve the provider's content-block index. The initial `input: {}` is a placeholder and emits empty argument text; actual `input_json_delta` fragments are concatenated by consumers. Missing or malformed indices remain absent rather than being synthesized.
-- The basic SDK streaming path exposes text deltas; it does not expose all tool/thinking stream fields. Bedrock remains a separate typed Converse adapter.
+- Streamed tool starts and argument fragments preserve the provider's content-block index. The initial `input: {}` is a placeholder and emits empty argument text; actual `input_json_delta` fragments are concatenated by consumers. Missing or malformed indices remain absent rather than being synthesized.
+- The adapter buffers incoming bytes until an SSE event is complete before decoding UTF-8. Bedrock reuses a separate typed Converse client.
 - Offline normalizer regressions cover interleaved tool indices, assembled JSON arguments, and absent/invalid indices. See the [streaming event format](https://platform.claude.com/docs/en/build-with-claude/streaming) and [input accumulation semantics](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming).
 
-Do not bypass the SDK with raw HTTP unless a required feature cannot be represented with the SDK and the gap is documented in tests and docs.
+`anthropic_plain_messages_reuse_connection_and_preserve_context_errors` verifies connection reuse, cache usage and HTTP error classification on ordinary text requests. Native Messages requires `max_tokens`. Explicit options take precedence over configured and catalog limits.
 
 ## Anthropic Bedrock
 

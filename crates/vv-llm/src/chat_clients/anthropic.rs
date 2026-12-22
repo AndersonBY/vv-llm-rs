@@ -2,12 +2,6 @@ use crate::{
     CapabilityPolicy, ChatRequest, ChatResponse, ChatStreamDelta, ChatTool, ChatUsage, Message,
     MessageContent, MessageRole, ModelCapabilities, ToolCall, VvLlmError,
 };
-use anthropic::client::{Client, ClientBuilder};
-use anthropic::types::{
-    ContentBlock as AnthropicContentBlock, ContentBlockDelta as AnthropicContentBlockDelta,
-    Message as AnthropicMessage, MessagesRequest, MessagesRequestBuilder,
-    MessagesStreamEvent as AnthropicStreamEvent, Role,
-};
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_sdk_bedrockruntime::{
@@ -15,6 +9,7 @@ use aws_sdk_bedrockruntime::{
 };
 use aws_smithy_types::{Blob, Document, Number};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bytes::BytesMut;
 use futures_util::{stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
@@ -28,6 +23,8 @@ pub struct AnthropicChatClient {
     model: String,
     api_base: String,
     api_key: String,
+    http: reqwest::Client,
+    max_output_tokens: Option<u32>,
     capabilities: Option<ModelCapabilities>,
     capability_policy: CapabilityPolicy,
 }
@@ -42,9 +39,16 @@ impl AnthropicChatClient {
             model: model.into(),
             api_base: api_base.into(),
             api_key: api_key.into(),
+            http: reqwest::Client::new(),
+            max_output_tokens: None,
             capabilities: None,
             capability_policy: CapabilityPolicy::Warn,
         }
+    }
+
+    pub fn with_max_output_tokens(mut self, limit: u32) -> Self {
+        self.max_output_tokens = Some(limit);
+        self
     }
 
     pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
@@ -70,62 +74,8 @@ impl AnthropicChatClient {
             &reasoning::model_capabilities(&model, &self.model, self.capabilities.as_ref()),
             self.capability_policy,
         )?;
-        to_anthropic_json(&self.model, request)
-    }
-
-    fn to_anthropic_request(&self, request: &ChatRequest) -> Result<MessagesRequest, VvLlmError> {
-        if !request.tools.is_empty() || request.tool_choice.is_some() {
-            return Err(VvLlmError::Configuration(
-                "direct Anthropic SDK path does not support tools; use Anthropic Bedrock resolved client for tool calls".to_string(),
-            ));
-        }
-
-        let mut system = Vec::new();
-        let mut messages = Vec::new();
-
-        for message in &request.messages {
-            match message.role {
-                MessageRole::System => {
-                    if let Some(text) = message.text_content() {
-                        system.push(text);
-                    }
-                }
-                MessageRole::User | MessageRole::Tool => {
-                    messages.push(to_anthropic_sdk_message(message, Role::User)?)
-                }
-                MessageRole::Assistant => {
-                    messages.push(to_anthropic_sdk_message(message, Role::Assistant)?)
-                }
-            }
-        }
-
-        let mut builder = MessagesRequestBuilder::default();
-        builder.model(request_model_or_default(&self.model, request));
-        builder.messages(messages);
-        builder.system(system.join("\n"));
-        builder.max_tokens(request.options.max_tokens.unwrap_or(1024) as usize);
-        builder.stream(request.options.stream.unwrap_or(false));
-        if let Some(temperature) = request.options.temperature {
-            builder.temperature(temperature as f64);
-        }
-        if let Some(top_p) = request.options.top_p {
-            builder.top_p(top_p as f64);
-        }
-        if !request.options.stop.is_empty() {
-            builder.stop_sequences(request.options.stop.clone());
-        }
-        builder
-            .build()
-            .map_err(|error| VvLlmError::Provider(error.to_string()))
-    }
-
-    fn client(&self) -> Result<Client, VvLlmError> {
-        ClientBuilder::default()
-            .api_key(self.api_key.clone())
-            .api_base(self.api_base.clone())
-            .default_model(self.model.clone())
-            .build()
-            .map_err(|error| VvLlmError::Provider(error.to_string()))
+        let limit = self.max_output_tokens.filter(|_| model == self.model);
+        to_anthropic_json(&model, request, body, limit)
     }
 
     fn headers(&self) -> Result<HeaderMap, VvLlmError> {
@@ -157,37 +107,9 @@ impl AnthropicChatClient {
         Ok(headers)
     }
 
-    async fn post_messages_json(&self, request: Value) -> Result<Value, VvLlmError> {
-        let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/messages",
-                self.api_base.trim_end_matches('/')
-            ))
-            .headers(self.headers()?)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|error| VvLlmError::Provider(error.to_string()))?;
-        let status = response.status();
-        let retry_after =
-            crate::utilities::parse_retry_after_headers(response.headers(), SystemTime::now());
-        let body = response
-            .text()
-            .await
-            .map_err(|error| VvLlmError::Provider(error.to_string()))?;
-        if !status.is_success() {
-            let value = serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body));
-            return Err(VvLlmError::from_status_with_retry_after(
-                status.as_u16(),
-                anthropic_error_message(&value),
-                retry_after,
-            ));
-        }
-        Ok(serde_json::from_str::<Value>(&body)?)
-    }
-
-    async fn messages_json_stream(&self, request: Value) -> Result<ChatStream, VvLlmError> {
-        let response = reqwest::Client::new()
+    async fn send_messages(&self, request: Value) -> Result<reqwest::Response, VvLlmError> {
+        let response = self
+            .http
             .post(format!(
                 "{}/v1/messages",
                 self.api_base.trim_end_matches('/')
@@ -212,6 +134,11 @@ impl AnthropicChatClient {
                 retry_after,
             ));
         }
+        Ok(response)
+    }
+
+    async fn messages_json_stream(&self, request: Value) -> Result<ChatStream, VvLlmError> {
+        let response = self.send_messages(request).await?;
         let bytes = response.bytes_stream();
         let state = AnthropicSseState::default();
 
@@ -220,25 +147,17 @@ impl AnthropicChatClient {
             |(mut bytes, mut state)| async move {
                 loop {
                     if let Some(event) = state.next_event() {
-                        match normalize_anthropic_sse_event(&event, &mut state.usage) {
+                        let decoded = std::str::from_utf8(&event)
+                            .map_err(|err| VvLlmError::Provider(err.to_string()))
+                            .and_then(|text| normalize_anthropic_sse_event(text, &mut state.usage));
+                        match decoded {
                             Ok(Some(delta)) => return Some((Ok(delta), (bytes, state))),
                             Ok(None) => continue,
                             Err(error) => return Some((Err(error), (bytes, state))),
                         }
                     }
                     match bytes.next().await {
-                        Some(Ok(chunk)) => {
-                            let text = match std::str::from_utf8(&chunk) {
-                                Ok(text) => text,
-                                Err(error) => {
-                                    return Some((
-                                        Err(VvLlmError::Provider(error.to_string())),
-                                        (bytes, state),
-                                    ))
-                                }
-                            };
-                            state.buffer.push_str(text);
-                        }
+                        Some(Ok(chunk)) => state.buffer.extend_from_slice(&chunk),
                         Some(Err(error)) => {
                             return Some((
                                 Err(VvLlmError::Provider(error.to_string())),
@@ -260,78 +179,27 @@ impl ChatClient for AnthropicChatClient {
     }
 
     async fn create_completion(&self, request: ChatRequest) -> Result<ChatResponse, VvLlmError> {
-        if request_needs_anthropic_json(&request) {
-            let response = self
-                .post_messages_json(self.to_anthropic_json(&request)?)
-                .await?;
-            return normalize_anthropic_response_json(response);
-        }
-        let response = self
-            .client()?
-            .messages(self.to_anthropic_request(&request)?)
+        let mut body = self.to_anthropic_json(&request)?;
+        body["stream"] = Value::Bool(false);
+        let response = self.send_messages(body).await?;
+        let data = response
+            .bytes()
             .await
-            .map_err(|error| VvLlmError::Provider(error.to_string()))?;
-        let content = response
-            .content
-            .into_iter()
-            .filter_map(|block| match block {
-                AnthropicContentBlock::Text { text } => Some(text),
-                AnthropicContentBlock::Image { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let usage = normalize_anthropic_usage(serde_json::to_value(response.usage).ok());
-
-        Ok(ChatResponse {
-            id: response.id,
-            model: response.model,
-            content,
-            tool_calls: Vec::new(),
-            reasoning_content: None,
-            usage,
-        })
+            .map_err(|err| VvLlmError::Http(err.to_string()))?;
+        normalize_anthropic_response_json(serde_json::from_slice(&data)?)
     }
 
     async fn create_stream(&self, request: ChatRequest) -> Result<ChatStream, VvLlmError> {
-        if request_needs_anthropic_json(&request) {
-            let mut request = self.to_anthropic_json(&ChatRequest {
-                options: crate::ChatRequestOptions {
-                    stream: Some(true),
-                    ..request.options.clone()
-                },
-                ..request
-            })?;
-            request["stream"] = Value::Bool(true);
-            return self.messages_json_stream(request).await;
-        }
-        let stream = self
-            .client()?
-            .messages_stream(self.to_anthropic_request(&ChatRequest {
-                options: crate::ChatRequestOptions {
-                    stream: Some(true),
-                    ..request.options.clone()
-                },
-                ..request
-            })?)
-            .await
-            .map_err(|error| VvLlmError::Provider(error.to_string()))?;
-        Ok(Box::pin(stream::unfold(stream, |mut stream| async move {
-            use futures_util::StreamExt;
-            let next = stream.next().await?;
-            let delta = next
-                .map(normalize_anthropic_stream_event)
-                .map_err(|error| VvLlmError::Provider(error.to_string()));
-            Some((delta, stream))
-        })))
+        let mut body = self.to_anthropic_json(&request)?;
+        body["stream"] = Value::Bool(true);
+        self.messages_json_stream(body).await
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AnthropicBedrockChatClient {
     model: String,
-    api_base: String,
-    region: String,
-    credentials: Value,
+    client: BedrockClient,
     capabilities: Option<ModelCapabilities>,
     capability_policy: CapabilityPolicy,
 }
@@ -346,19 +214,28 @@ impl AnthropicBedrockChatClient {
         let region = region.ok_or_else(|| {
             VvLlmError::Configuration("Anthropic Bedrock endpoint requires region".to_string())
         })?;
-        if credential_value(&credentials, "access_key").is_none()
-            || credential_value(&credentials, "secret_key").is_none()
-        {
-            return Err(VvLlmError::Configuration(
-                "Anthropic Bedrock endpoint requires access_key and secret_key".to_string(),
-            ));
+        let aws_credentials = Credentials::new(
+            credential_value(&credentials, "access_key").ok_or_else(|| {
+                VvLlmError::Configuration("Anthropic Bedrock endpoint requires access_key".into())
+            })?,
+            credential_value(&credentials, "secret_key").ok_or_else(|| {
+                VvLlmError::Configuration("Anthropic Bedrock endpoint requires secret_key".into())
+            })?,
+            credential_value(&credentials, "session_token"),
+            None,
+            "vv-llm",
+        );
+        let mut config = BedrockConfig::builder()
+            .behavior_version_latest()
+            .region(Region::new(region))
+            .credentials_provider(aws_credentials);
+        let api_base = api_base.into();
+        if !api_base.is_empty() {
+            config = config.endpoint_url(api_base);
         }
-
         Ok(Self {
             model: model.into(),
-            api_base: api_base.into(),
-            region,
-            credentials,
+            client: BedrockClient::from_conf(config.build()),
             capabilities: None,
             capability_policy: CapabilityPolicy::Warn,
         })
@@ -387,25 +264,7 @@ impl AnthropicBedrockChatClient {
             &reasoning::model_capabilities(&model, &self.model, self.capabilities.as_ref()),
             self.capability_policy,
         )?;
-        to_anthropic_json(&self.model, request)
-    }
-
-    fn client(&self) -> BedrockClient {
-        let credentials = Credentials::new(
-            credential_value(&self.credentials, "access_key").unwrap_or_default(),
-            credential_value(&self.credentials, "secret_key").unwrap_or_default(),
-            credential_value(&self.credentials, "session_token"),
-            None,
-            "vv-llm",
-        );
-        let mut config = BedrockConfig::builder()
-            .behavior_version_latest()
-            .region(Region::new(self.region.clone()))
-            .credentials_provider(credentials);
-        if !self.api_base.is_empty() {
-            config = config.endpoint_url(self.api_base.clone());
-        }
-        BedrockClient::from_conf(config.build())
+        to_anthropic_json(&model, request, body, None)
     }
 }
 
@@ -427,7 +286,7 @@ impl ChatClient for AnthropicBedrockChatClient {
         )?;
         let bedrock_request = to_bedrock_request(&self.model, &request)?;
         let mut operation = self
-            .client()
+            .client
             .converse()
             .model_id(bedrock_request.model_id)
             .set_messages(Some(bedrock_request.messages));
@@ -498,7 +357,7 @@ impl ChatClient for AnthropicBedrockChatClient {
         )?;
         let bedrock_request = to_bedrock_request(&self.model, &request)?;
         let mut operation = self
-            .client()
+            .client
             .converse_stream()
             .model_id(bedrock_request.model_id)
             .set_messages(Some(bedrock_request.messages));
@@ -560,7 +419,42 @@ struct BedrockChatRequest {
     tool_config: Option<bedrock::ToolConfiguration>,
 }
 
-fn to_anthropic_json(model: &str, request: &ChatRequest) -> Result<Value, VvLlmError> {
+fn to_anthropic_json(
+    model: &str,
+    request: &ChatRequest,
+    extra: Value,
+    configured_limit: Option<u32>,
+) -> Result<Value, VvLlmError> {
+    let explicit = request
+        .options
+        .max_completion_tokens
+        .or(request.options.max_tokens);
+    let body_limit = extra
+        .get("max_tokens")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| VvLlmError::Configuration("Invalid max_tokens".into()))
+        })
+        .transpose()?;
+    if matches!((explicit, body_limit), (Some(a), Some(b)) if a != b) {
+        return Err(VvLlmError::Configuration(
+            "Conflicting max_tokens values".into(),
+        ));
+    }
+    let limit = explicit
+        .or(body_limit)
+        .or(configured_limit)
+        .or_else(|| {
+            crate::defaults::catalog_model(crate::BackendType::Anthropic, model)?.max_output_tokens
+        })
+        .ok_or_else(|| {
+            VvLlmError::Configuration(format!(
+                "Anthropic model {model} requires max_tokens or configured max_output_tokens"
+            ))
+        })?;
+
     let mut system = Vec::<Value>::new();
     let mut messages = Vec::new();
 
@@ -587,7 +481,7 @@ fn to_anthropic_json(model: &str, request: &ChatRequest) -> Result<Value, VvLlmE
     let mut value = json!({
         "model": request_model_or_default(model, request),
         "messages": messages,
-        "max_tokens": request.options.max_tokens.unwrap_or(1024),
+        "max_tokens": limit,
         "stream": request.options.stream.unwrap_or(false),
     });
     if system.iter().any(block_has_anthropic_extension) {
@@ -626,7 +520,7 @@ fn to_anthropic_json(model: &str, request: &ChatRequest) -> Result<Value, VvLlmE
     if let Some(thinking) = &request.options.thinking {
         value["thinking"] = thinking.clone();
     }
-    merge_extra_body(&mut value, &reasoning::resolve_body(request, "anthropic")?);
+    merge_extra_body(&mut value, &extra);
 
     Ok(value)
 }
@@ -754,14 +648,21 @@ fn to_bedrock_request(
         }
     }
 
-    let inference_config = if request.options.max_tokens.is_some()
+    let limit = request
+        .options
+        .max_completion_tokens
+        .or(request.options.max_tokens);
+    let inference_config = if limit.is_some()
         || request.options.temperature.is_some()
         || request.options.top_p.is_some()
         || !request.options.stop.is_empty()
     {
         let mut builder = bedrock::InferenceConfiguration::builder();
-        if let Some(max_tokens) = request.options.max_tokens {
-            builder = builder.max_tokens(max_tokens as i32);
+        if let Some(max_tokens) = limit {
+            builder =
+                builder.max_tokens(i32::try_from(max_tokens).map_err(|_| {
+                    VvLlmError::Configuration("Bedrock max_tokens exceeds i32".into())
+                })?);
         }
         if let Some(temperature) = request.options.temperature {
             builder = builder.temperature(temperature);
@@ -810,31 +711,6 @@ fn to_bedrock_request(
         inference_config,
         tool_config,
     })
-}
-
-fn to_anthropic_sdk_message(message: &Message, role: Role) -> Result<AnthropicMessage, VvLlmError> {
-    let mut content = Vec::new();
-    for block in &message.content {
-        match block {
-            MessageContent::Text { text, .. } => {
-                content.push(AnthropicContentBlock::Text { text: text.clone() });
-            }
-            MessageContent::ImageUrl { url, .. } => {
-                let data = parse_data_url(url)?;
-                content.push(AnthropicContentBlock::Image {
-                    source: "base64".to_string(),
-                    media_type: data.media_type,
-                    data: data.base64,
-                });
-            }
-        }
-    }
-    if content.is_empty() {
-        content.push(AnthropicContentBlock::Text {
-            text: message.text_content().unwrap_or_default(),
-        });
-    }
-    Ok(AnthropicMessage { role, content })
 }
 
 fn to_bedrock_message(
@@ -921,27 +797,6 @@ fn to_bedrock_tool_choice(choice: &str) -> Result<Option<bedrock::ToolChoice>, V
             "unsupported tool_choice value: {other}"
         ))),
     }
-}
-
-fn request_needs_anthropic_json(request: &ChatRequest) -> bool {
-    !request.tools.is_empty()
-        || request.tool_choice.is_some()
-        || request.options.thinking.is_some()
-        || request.options.reasoning_effort.is_some()
-        || !is_empty_extra_body(&request.extra_body)
-        || request
-            .messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .any(|content| {
-                matches!(
-                    content,
-                    MessageContent::Text {
-                        cache_control: Some(_),
-                        ..
-                    }
-                )
-            })
 }
 
 fn is_empty_extra_body(value: &Value) -> bool {
@@ -1199,6 +1054,27 @@ mod tests {
     }
 
     #[test]
+    fn sse_preserves_utf8_and_mixed_frame_boundaries() {
+        let mut state = AnthropicSseState::default();
+        let data = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\r\n\r\ndata: {\"type\":\"message_stop\"}\n\n";
+        let split = data.find('你').unwrap() + 1;
+        state.buffer.extend_from_slice(&data.as_bytes()[..split]);
+        assert!(state.next_event().is_none());
+        state.buffer.extend_from_slice(&data.as_bytes()[split..]);
+        for expected in ["你好", ""] {
+            let event = state.next_event().unwrap();
+            let delta = normalize_anthropic_sse_event(
+                std::str::from_utf8(&event).unwrap(),
+                &mut state.usage,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(delta.content, expected);
+            assert_eq!(delta.done, expected.is_empty());
+        }
+    }
+
+    #[test]
     fn anthropic_sse_state_drains_multiple_events_from_one_network_chunk() {
         let mut state = AnthropicSseState {
             buffer: concat!(
@@ -1207,18 +1083,19 @@ mod tests {
                 "event: message_delta\n",
                 "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n"
             )
-            .to_string(),
-            usage: None,
+            .as_bytes().into(),
+            ..Default::default()
         };
 
         let first = state.next_event().expect("first buffered event");
-        normalize_anthropic_sse_event(&first, &mut state.usage)
+        normalize_anthropic_sse_event(std::str::from_utf8(&first).unwrap(), &mut state.usage)
             .expect("normalize first event")
             .expect("first delta");
         let second = state.next_event().expect("second buffered event");
-        let second = normalize_anthropic_sse_event(&second, &mut state.usage)
-            .expect("normalize second event")
-            .expect("second delta");
+        let second =
+            normalize_anthropic_sse_event(std::str::from_utf8(&second).unwrap(), &mut state.usage)
+                .expect("normalize second event")
+                .expect("second delta");
 
         let usage = second.usage.expect("merged usage");
         assert_eq!(usage.input_tokens, Some(10));
@@ -1258,8 +1135,8 @@ fn normalize_anthropic_response_json(value: Value) -> Result<ChatResponse, VvLlm
     let content = value
         .get("content")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .ok_or_else(|| VvLlmError::Provider("Anthropic response missing content array".into()))?
+        .iter()
         .filter_map(text_block_text)
         .collect::<Vec<_>>()
         .join("\n");
@@ -1276,24 +1153,24 @@ fn normalize_anthropic_response_json(value: Value) -> Result<ChatResponse, VvLlm
 
 #[derive(Debug, Default)]
 struct AnthropicSseState {
-    buffer: String,
+    buffer: BytesMut,
+    scan: usize,
     usage: Option<ChatUsage>,
 }
 
 impl AnthropicSseState {
-    fn next_event(&mut self) -> Option<String> {
-        let separator = self
-            .buffer
-            .find("\n\n")
-            .or_else(|| self.buffer.find("\r\n\r\n"))?;
-        let event = self.buffer[..separator].to_string();
-        let drain_to = if self.buffer[separator..].starts_with("\r\n\r\n") {
-            separator + 4
-        } else {
-            separator + 2
-        };
-        self.buffer.drain(..drain_to);
-        Some(event)
+    fn next_event(&mut self) -> Option<BytesMut> {
+        // A network chunk may split both a delimiter and a UTF-8 code point.
+        for i in self.scan..self.buffer.len() {
+            if self.buffer[i] == b'\n'
+                && (self.buffer[..i].ends_with(b"\n") || self.buffer[..i].ends_with(b"\n\r"))
+            {
+                self.scan = 0;
+                return Some(self.buffer.split_to(i + 1));
+            }
+        }
+        self.scan = self.buffer.len();
+        None
     }
 }
 
@@ -1336,6 +1213,7 @@ fn normalize_anthropic_stream_json(
         .and_then(Value::as_str)
         .unwrap_or_default()
     {
+        "error" => Err(VvLlmError::Provider(anthropic_error_message(&value))),
         "message_start" => {
             merge_anthropic_usage(
                 accumulated_usage,
@@ -1593,34 +1471,6 @@ fn normalize_bedrock_usage(usage: bedrock::TokenUsage) -> ChatUsage {
         cache_read_input_tokens,
         cache_creation_input_tokens,
         raw_usage: Some(Value::Object(raw_usage)),
-    }
-}
-
-fn normalize_anthropic_stream_event(event: AnthropicStreamEvent) -> ChatStreamDelta {
-    match event {
-        AnthropicStreamEvent::ContentBlockStart { content_block, .. } => match content_block {
-            AnthropicContentBlock::Text { text } => ChatStreamDelta {
-                content: text,
-                ..Default::default()
-            },
-            AnthropicContentBlock::Image { .. } => ChatStreamDelta::default(),
-        },
-        AnthropicStreamEvent::ContentBlockDelta { delta, .. } => match delta {
-            AnthropicContentBlockDelta::TextDelta { text } => ChatStreamDelta {
-                content: text,
-                ..Default::default()
-            },
-        },
-        AnthropicStreamEvent::MessageStart { message } => ChatStreamDelta {
-            raw_content: serde_json::to_value(message).ok(),
-            ..Default::default()
-        },
-        AnthropicStreamEvent::MessageDelta { .. } => ChatStreamDelta::default(),
-        AnthropicStreamEvent::MessageStop => ChatStreamDelta {
-            done: true,
-            ..Default::default()
-        },
-        AnthropicStreamEvent::ContentBlockStop { .. } => ChatStreamDelta::default(),
     }
 }
 

@@ -11,6 +11,7 @@ python scripts/sync_contract.py --check
 python -m unittest scripts/test_sync_contract.py
 cargo fmt --check
 cargo test
+cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 

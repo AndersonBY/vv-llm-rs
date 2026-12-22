@@ -6,8 +6,12 @@
 
 ```toml
 [dependencies]
-vv-llm = "0.8.15"
+vv-llm = "0.9.0"
 ```
+
+聊天请求保留完整对话，不自动分词或截断。OpenAI 兼容接口默认省略输出上限。对于 OpenAI 推理模型，客户端会把 `max_tokens` 映射到 `max_completion_tokens`。原生 Anthropic Messages 使用配置或目录中的输出上限。自定义模型缺少该配置时，请显式传入 `max_tokens`。
+
+本地 BPE 计数需启用 `vv-llm = { version = "0.9.0", features = ["tokenizers"] }`。其他模型家族的本地结果仅为估算。`cutoff_messages` 仅用于显式裁剪纯文本历史，保留系统消息，遇到工具调用或图片会报错。远程计数无需此功能，失败时直接返回错误。
 
 包已经发布到官方 crates.io，名称是 `vv-llm`，Rust 代码中以 `vv_llm` 导入。本仓库本地开发时可以使用 `vv-llm = { path = "crates/vv-llm" }`。
 
@@ -212,7 +216,7 @@ while let Some(delta) = stream.next().await {
 }
 ```
 
-OpenAI-compatible stream 会归一化文本、工具调用、usage chunk，以及 `<think>...</think>` 或 Gemini `<thought>...</thought>` 这类 tagged reasoning。Anthropic Bedrock stream 会归一化文本、工具调用、reasoning 和 usage 事件。直接 Anthropic SDK 路径目前只暴露文本 streaming，因为上游 Rust crate 没有暴露工具/思考流请求字段。
+OpenAI-compatible stream 会归一化文本、工具调用、usage chunk，以及 `<think>...</think>` 或 Gemini `<thought>...</thought>` 这类 tagged reasoning。Anthropic Bedrock stream 会归一化文本、工具调用、reasoning 和 usage 事件。Anthropic 直连的文本请求、工具调用和流式响应共用一个 HTTP 客户端。
 
 对于 OpenAI-compatible 客户端，`create_stream` 始终发送 `stream: true`。调用方未提供 `ChatRequestOptions::stream_options` 时，还会默认发送 `{"include_usage": true}`，让需要显式 opt-in 的服务商返回最终 usage chunk；调用方显式提供的 `stream_options`（包括 `{"include_usage": false}`）会原样保留。该默认值不影响非流式请求和其他 provider adapter。
 
@@ -399,7 +403,7 @@ Anthropic Bedrock endpoint 使用 `endpoint_type: "anthropic_bedrock"`，并配�
 - **多模态消息** — 对支持的 provider 发送文本和图片消息块
 - **Vertex 鉴权** — Google access token 换取和进程内缓存
 - **检索客户端** — OpenAI-compatible embedding 与自定义 JSON rerank
-- **Token 统计** — 本地 tiktoken fallback，以及基于 settings 的 token server/provider tokenizer 调用
+- **Token 统计** — 按需使用本地分词器、计数服务或提供商接口
 - **类型化错误** — configuration、provider、HTTP、serialization、model、endpoint 等错误类型
 - **版本化 middleware** — 稳定的 `v1` 请求、响应、stream-start 和错误 hook
 - **Retry executor** — 分类瞬时错误、退避、抖动、`Retry-After` 和总 deadline
@@ -425,7 +429,7 @@ use vv_llm::utilities::{
 |---|---|
 | `normalize_text_messages` | 合并相邻同角色文本消息，不合并图片或工具数据 |
 | `count_tokens` | 使用支持的模型 tokenizer 统计 token |
-| `count_tokens_with_settings` | 优先使用已配置的 token server 和 provider tokenizer endpoint，然后回退到本地计数 |
+| `count_tokens_with_settings` | 优先使用计数服务或提供商接口，远程计数失败时返回错误 |
 | `count_message_tokens` | 统计 chat request 中的文本、图片占位和工具 token |
 | `parse_retry_after` | 把 `retry-after-ms` 或秒数/HTTP-date `Retry-After` 解析为 `Duration` |
 | `RetryPolicy` | 退避、抖动、可配置的可重试分类和总 deadline 策略 |

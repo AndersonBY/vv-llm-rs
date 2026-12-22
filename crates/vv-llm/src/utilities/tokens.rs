@@ -15,7 +15,23 @@ pub fn count_tokens(text: &str, model: &str) -> Result<usize, VvLlmError> {
         return Ok((text.chars().count() as f64 / 1.33) as usize);
     }
 
-    let bpe = if normalized_model == "gpt-3.5-turbo"
+    #[cfg(feature = "tokenizers")]
+    {
+        Ok(encoding(&normalized_model)
+            .encode_with_special_tokens(text)
+            .len())
+    }
+    #[cfg(not(feature = "tokenizers"))]
+    {
+        Err(VvLlmError::Configuration(
+            "Local token counting requires the 'tokenizers' Cargo feature".into(),
+        ))
+    }
+}
+
+#[cfg(feature = "tokenizers")]
+fn encoding(normalized_model: &str) -> &'static tiktoken_rs::CoreBPE {
+    if normalized_model == "gpt-3.5-turbo"
         || normalized_model.starts_with("moonshot")
         || normalized_model.starts_with("kimi")
         || normalized_model.starts_with("gemini")
@@ -25,9 +41,7 @@ pub fn count_tokens(text: &str, model: &str) -> Result<usize, VvLlmError> {
         tiktoken_rs::cl100k_base_singleton()
     } else {
         tiktoken_rs::o200k_base_singleton()
-    };
-
-    Ok(bpe.encode_with_special_tokens(text).len())
+    }
 }
 
 pub async fn count_tokens_with_settings(
@@ -43,7 +57,7 @@ pub async fn count_token_value_with_settings(
     text: Value,
     model: &str,
 ) -> Result<usize, VvLlmError> {
-    if let Ok(Some(tokens)) = count_with_token_server(settings, &text, model).await {
+    if let Some(tokens) = count_with_token_server(settings, &text, model).await? {
         return Ok(tokens);
     }
 
@@ -52,7 +66,7 @@ pub async fn count_token_value_with_settings(
         other => other.to_string(),
     };
 
-    if let Ok(Some(tokens)) = count_with_provider_tokenizer(settings, &text, model).await {
+    if let Some(tokens) = count_with_provider_tokenizer(settings, &text, model).await? {
         return Ok(tokens);
     }
 
@@ -77,15 +91,20 @@ async fn count_with_token_server(
         .json(&json!({ "text": text, "model": model }))
         .send()
         .await
-        .map_err(|error| VvLlmError::Http(error.to_string()))?;
+        .map_err(|error| VvLlmError::Http(error.without_url().to_string()))?;
     if !response.status().is_success() {
-        return Ok(None);
+        return Err(VvLlmError::Provider(format!(
+            "Token server returned {}",
+            response.status()
+        )));
     }
     let body = response
         .json::<Value>()
         .await
-        .map_err(|error| VvLlmError::Provider(error.to_string()))?;
-    Ok(value_at_path(&body, &["total_tokens"]))
+        .map_err(|error| VvLlmError::Provider(error.without_url().to_string()))?;
+    value_at_path(&body, &["total_tokens"])
+        .map(Some)
+        .ok_or_else(|| VvLlmError::Provider("Token count response missing total_tokens".into()))
 }
 
 async fn count_with_provider_tokenizer(
@@ -96,10 +115,16 @@ async fn count_with_provider_tokenizer(
     let Some(backend) = tokenizer_backend_for_model(model) else {
         return Ok(None);
     };
-    let resolved = match settings.resolve_chat_model(backend, model) {
-        Ok(resolved) => resolved,
-        Err(_) => return Ok(None),
+    let Some(models) = settings.backends.get(backend.as_str()).map(|b| &b.models) else {
+        return Ok(None);
     };
+    let configured = models
+        .get(model)
+        .or_else(|| models.values().find(|entry| entry.id == model));
+    if configured.is_none_or(|entry| entry.endpoints.is_empty()) {
+        return Ok(None);
+    }
+    let resolved = settings.resolve_chat_model(backend, model)?;
 
     match backend {
         BackendType::MiniMax => count_minimax_tokens(text, &resolved).await.map(Some),
@@ -209,12 +234,12 @@ async fn count_gemini_tokens(
         }
     }));
     if let Some(api_key) = &resolved.endpoint.api_key {
-        request = request.query(&[("key", api_key)]);
+        request = request.header("x-goog-api-key", api_key);
     }
     let response = request
         .send()
         .await
-        .map_err(|error| VvLlmError::Http(error.to_string()))?;
+        .map_err(|error| VvLlmError::Http(error.without_url().to_string()))?;
     if !response.status().is_success() {
         return Err(VvLlmError::Provider(format!(
             "Gemini token count failed with status {}",
@@ -224,7 +249,7 @@ async fn count_gemini_tokens(
     let body = response
         .json::<Value>()
         .await
-        .map_err(|error| VvLlmError::Provider(error.to_string()))?;
+        .map_err(|error| VvLlmError::Provider(error.without_url().to_string()))?;
     value_at_path(&body, &["totalTokens"]).ok_or_else(|| {
         VvLlmError::Provider("Gemini token count response missing totalTokens".to_string())
     })
@@ -318,7 +343,7 @@ async fn count_anthropic_tokens(
     let response = request
         .send()
         .await
-        .map_err(|error| VvLlmError::Http(error.to_string()))?;
+        .map_err(|error| VvLlmError::Http(error.without_url().to_string()))?;
     if !response.status().is_success() {
         return Err(VvLlmError::Provider(format!(
             "Anthropic token count failed with status {}",
@@ -328,8 +353,10 @@ async fn count_anthropic_tokens(
     let body = response
         .json::<Value>()
         .await
-        .map_err(|error| VvLlmError::Provider(error.to_string()))?;
-    Ok(value_at_path(&body, &["input_tokens"]))
+        .map_err(|error| VvLlmError::Provider(error.without_url().to_string()))?;
+    value_at_path(&body, &["input_tokens"])
+        .map(Some)
+        .ok_or_else(|| VvLlmError::Provider("Token count response missing input_tokens".into()))
 }
 
 async fn post_json(
@@ -348,7 +375,7 @@ async fn post_json(
     let response = request
         .send()
         .await
-        .map_err(|error| VvLlmError::Http(error.to_string()))?;
+        .map_err(|error| VvLlmError::Http(error.without_url().to_string()))?;
     if !response.status().is_success() {
         return Err(VvLlmError::Provider(format!(
             "token count failed with status {}",
@@ -358,7 +385,7 @@ async fn post_json(
     response
         .json::<Value>()
         .await
-        .map_err(|error| VvLlmError::Provider(error.to_string()))
+        .map_err(|error| VvLlmError::Provider(error.without_url().to_string()))
 }
 
 fn client_for_endpoint(endpoint: &EndpointConfig) -> Result<reqwest::Client, VvLlmError> {
@@ -366,12 +393,12 @@ fn client_for_endpoint(endpoint: &EndpointConfig) -> Result<reqwest::Client, VvL
     if let Some(proxy) = &endpoint.proxy {
         builder = builder.proxy(
             reqwest::Proxy::all(proxy)
-                .map_err(|error| VvLlmError::Configuration(error.to_string()))?,
+                .map_err(|error| VvLlmError::Configuration(error.without_url().to_string()))?,
         );
     }
     builder
         .build()
-        .map_err(|error| VvLlmError::Configuration(error.to_string()))
+        .map_err(|error| VvLlmError::Configuration(error.without_url().to_string()))
 }
 
 fn value_at_path(value: &Value, path: &[&str]) -> Option<usize> {
@@ -481,51 +508,60 @@ pub fn count_message_tokens(
     Ok(tokens)
 }
 
+/// Explicit text-only trimming. Chat clients never call this helper.
+/// Preserve the system message and keep the longest suffix of whole messages
+/// that fits the per-message text budget. Only an oversized last text is sliced.
 pub fn cutoff_messages(
     mut messages: Vec<Message>,
     max_count: usize,
     model: &str,
 ) -> Result<Vec<Message>, VvLlmError> {
-    if messages.is_empty() {
-        return Ok(messages);
+    let mut remaining = max_count;
+    let first = usize::from(
+        messages
+            .first()
+            .is_some_and(|m| m.role == MessageRole::System),
+    );
+    if messages.iter().any(|m| {
+        m.role == MessageRole::Tool
+            || !m.tool_calls.is_empty()
+            || m.content
+                .iter()
+                .any(|c| !matches!(c, MessageContent::Text { .. }))
+    }) {
+        return Err(VvLlmError::Configuration(
+            "cutoff_messages only supports text histories without tool calls".into(),
+        ));
     }
-
-    let mut total = 0usize;
-    let system_message = if messages
-        .first()
-        .map(|message| message.role == MessageRole::System)
-        .unwrap_or(false)
-    {
-        let system = messages.remove(0);
-        let system_tokens = message_text_token_count(&system, model)?;
-        if system_tokens > max_count {
-            return Ok(vec![truncate_message_tail(&system, max_count)]);
-        }
-        total += system_tokens;
-        Some(system)
-    } else {
-        None
-    };
-
-    for (index, message) in messages.iter().rev().enumerate() {
-        total += message_text_token_count(message, model)?;
-        if total < max_count {
+    if first == 1 {
+        remaining = remaining
+            .checked_sub(message_text_token_count(&messages[0], model)?)
+            .ok_or_else(|| {
+                VvLlmError::Configuration("System message exceeds the token budget".into())
+            })?;
+    }
+    for i in (first..messages.len()).rev() {
+        let count = message_text_token_count(&messages[i], model)?;
+        if count <= remaining {
+            remaining -= count;
             continue;
         }
-
-        let mut result = system_message.into_iter().collect::<Vec<_>>();
-        if index == 0 {
-            result.push(truncate_message_tail(message, max_count));
-        } else {
-            let start = messages.len().saturating_sub(index);
-            result.extend(messages[start..].iter().cloned());
+        let mut start = i + 1;
+        if start == messages.len() && remaining > 0 {
+            let [MessageContent::Text { text, .. }] = messages[i].content.as_mut_slice() else {
+                return Err(VvLlmError::Configuration(
+                    "Cannot trim a multi-block message".into(),
+                ));
+            };
+            trim_text_tail(text, remaining, model)?;
+            if !text.is_empty() {
+                start = i;
+            }
         }
-        return Ok(result);
+        messages.drain(first..start);
+        break;
     }
-
-    let mut result = system_message.into_iter().collect::<Vec<_>>();
-    result.extend(messages);
-    Ok(result)
+    Ok(messages)
 }
 
 fn message_text_token_count(message: &Message, model: &str) -> Result<usize, VvLlmError> {
@@ -537,23 +573,36 @@ fn message_text_token_count(message: &Message, model: &str) -> Result<usize, VvL
     }
 }
 
-fn truncate_message_tail(message: &Message, max_chars: usize) -> Message {
-    let text = message.text_content().unwrap_or_default();
-    let truncated = if max_chars == 0 {
-        String::new()
-    } else {
-        let mut chars = text.chars().rev().take(max_chars).collect::<Vec<_>>();
-        chars.reverse();
-        chars.into_iter().collect()
-    };
-
-    Message {
-        role: message.role,
-        content: vec![MessageContent::text(truncated)],
-        name: message.name.clone(),
-        tool_call_id: message.tool_call_id.clone(),
-        tool_calls: message.tool_calls.clone(),
-        reasoning_content: message.reasoning_content.clone(),
-        extensions: message.extensions.clone(),
+fn trim_text_tail(text: &mut String, limit: usize, model: &str) -> Result<(), VvLlmError> {
+    let normalized = model.to_ascii_lowercase();
+    if normalized.starts_with("abab") || normalized.starts_with("minimax") {
+        return Err(VvLlmError::Configuration(
+            "Cannot trim text with an estimated token count".into(),
+        ));
+    }
+    #[cfg(feature = "tokenizers")]
+    {
+        let bpe = encoding(&normalized);
+        let ids = bpe.encode_with_special_tokens(text);
+        let tail = bpe
+            .decode_bytes(&ids[ids.len().saturating_sub(limit)..])
+            .map_err(|e| VvLlmError::Provider(e.to_string()))?;
+        let mut start = text.len() - tail.len();
+        // One Unicode scalar can span multiple BPE tokens.
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        while count_tokens(&text[start..], model)? > limit {
+            start = text.ceil_char_boundary(start + 1);
+        }
+        text.drain(..start);
+        Ok(())
+    }
+    #[cfg(not(feature = "tokenizers"))]
+    {
+        let _ = (text, limit);
+        Err(VvLlmError::Configuration(
+            "Text trimming requires the 'tokenizers' Cargo feature".into(),
+        ))
     }
 }

@@ -3,13 +3,15 @@ use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use std::io::Cursor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+#[cfg(feature = "tokenizers")]
+use vv_llm::{utilities::count_message_tokens, ChatTool};
 use vv_llm::{
     utilities::{
-        calculate_image_tokens, count_message_tokens, count_tokens, count_tokens_fallback,
-        count_tokens_with_settings, cutoff_messages, normalize_image_inputs,
-        normalize_image_inputs_async, normalize_text_messages, RetryPolicy,
+        calculate_image_tokens, count_tokens, count_tokens_fallback, count_tokens_with_settings,
+        cutoff_messages, normalize_image_inputs, normalize_image_inputs_async,
+        normalize_text_messages, RetryPolicy,
     },
-    ChatRequest, ChatTool, LlmSettings, Message, MessageContent, MessageRole,
+    ChatRequest, LlmSettings, Message, MessageContent, MessageRole,
 };
 
 #[derive(Debug)]
@@ -247,6 +249,7 @@ fn fallback_token_counter_is_deterministic() {
     assert_eq!(count_tokens_fallback(""), 0);
 }
 
+#[cfg(feature = "tokenizers")]
 #[test]
 fn tiktoken_counter_matches_openai_encodings() {
     assert_eq!(count_tokens("hello world", "gpt-3.5-turbo").unwrap(), 2);
@@ -257,6 +260,7 @@ fn tiktoken_counter_matches_openai_encodings() {
     );
 }
 
+#[cfg(feature = "tokenizers")]
 #[test]
 fn token_counter_falls_back_for_unknown_models() {
     assert_eq!(
@@ -265,6 +269,7 @@ fn token_counter_falls_back_for_unknown_models() {
     );
 }
 
+#[cfg(feature = "tokenizers")]
 #[test]
 fn token_counter_matches_python_provider_fallbacks() {
     assert_eq!(count_tokens("abcd", "MiniMax-M2.7").unwrap(), 3);
@@ -375,10 +380,8 @@ async fn async_token_counter_uses_gemini_count_tokens_endpoint() {
     let captured = request_handle.await.unwrap();
 
     assert_eq!(tokens, 29);
-    assert_eq!(
-        captured.path,
-        "/v1beta/models/gemini-2.5-pro:countTokens?key=gemini-key"
-    );
+    assert_eq!(captured.path, "/v1beta/models/gemini-2.5-pro:countTokens");
+    assert!(captured.headers.contains("x-goog-api-key: gemini-key"));
     assert!(captured.body.contains(r#""role":"USER""#));
     assert!(captured.body.contains(r#""text":"hello gemini""#));
 }
@@ -473,6 +476,7 @@ fn image_token_counter_matches_python_formula() {
     assert_eq!(calculate_image_tokens(2048, 2048, "moonshot-v1-8k"), 1024);
 }
 
+#[cfg(feature = "tokenizers")]
 #[test]
 fn message_token_counter_counts_text_images_and_tools() {
     let messages = vec![
@@ -516,6 +520,7 @@ fn message_token_counter_counts_text_images_and_tools() {
     );
 }
 
+#[cfg(feature = "tokenizers")]
 #[test]
 fn cutoff_messages_preserves_system_and_keeps_recent_messages() {
     let messages = vec![
@@ -528,8 +533,8 @@ fn cutoff_messages_preserves_system_and_keeps_recent_messages() {
     let truncated = cutoff_messages(messages, 3, "gpt-4o").unwrap();
 
     assert_eq!(truncated.first().unwrap().role, MessageRole::System);
-    assert_eq!(truncated.len(), 2);
-    assert_eq!(truncated[1].text_content().as_deref(), Some("latest"));
+    assert_eq!(truncated.len(), 3);
+    assert_eq!(truncated[2].text_content().as_deref(), Some("latest"));
 }
 
 #[test]
@@ -673,4 +678,55 @@ fn normalization_does_not_merge_different_roles_or_images() {
 
     let normalized = normalize_text_messages(messages);
     assert_eq!(normalized.len(), 3);
+}
+
+#[cfg(not(feature = "tokenizers"))]
+#[test]
+fn local_count_requires_opt_in() {
+    assert!(count_tokens("hello", "gpt-4o")
+        .unwrap_err()
+        .to_string()
+        .contains("tokenizers"));
+    assert!(cutoff_messages(vec![Message::text(MessageRole::User, "hello")], 1, "gpt-4o").is_err());
+}
+
+#[cfg(feature = "tokenizers")]
+#[test]
+fn cutoff_uses_token_boundaries_and_reserves_system_budget() {
+    let original = "A".repeat(1024);
+    let messages = vec![
+        Message::text(MessageRole::System, "system"),
+        Message::text(MessageRole::User, &original),
+    ];
+    let trimmed = cutoff_messages(messages, 128, "gpt-4o").unwrap();
+    assert_eq!(trimmed[1].text_content().unwrap(), "A".repeat(1016));
+    let text = "你好世界𠮷".repeat(6);
+    for limit in 1..12 {
+        let trimmed = cutoff_messages(
+            vec![Message::text(MessageRole::User, &text)],
+            limit,
+            "gpt-4o",
+        )
+        .unwrap();
+        if let Some(last) = trimmed.last() {
+            let tail = last.text_content().unwrap();
+            assert!(text.ends_with(&tail));
+            assert!(count_tokens(&tail, "gpt-4o").unwrap() <= limit);
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_token_server_result_is_not_replaced_by_a_local_count() {
+    let (url, task) = spawn_json_server(r#"{"total_tokens":"unknown"}"#).await;
+    let settings = LlmSettings::from_json_str(&format!(
+        r#"{{"token_server":{{"host":"127.0.0.1","port":8338,"url":"{url}"}}}}"#
+    ))
+    .unwrap();
+    assert!(count_tokens_with_settings(&settings, "hello", "gpt-4o")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("total_tokens"));
+    task.await.unwrap();
 }

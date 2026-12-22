@@ -297,7 +297,7 @@ fn openai_compatible_adapter_maps_python_style_chat_options() {
 
     assert_eq!(json["model"], "gpt-5.2");
     assert!((json["temperature"].as_f64().unwrap() - 0.1).abs() < 0.000_001);
-    assert_eq!(json["max_tokens"], 64);
+    assert!(json.get("max_tokens").is_none());
     assert_eq!(json["max_completion_tokens"], 96);
     assert!((json["top_p"].as_f64().unwrap() - 0.9).abs() < 0.000_001);
     assert_eq!(json["stop"], serde_json::json!(["END", "DONE"]));
@@ -1878,4 +1878,105 @@ async fn vertex_token_provider_reuses_valid_cached_token() {
 
     assert_eq!(token.token, "cached-token");
     assert_eq!(token.expires_at, 4102444800.0);
+}
+
+#[test]
+fn output_limits_follow_the_selected_protocol_and_model() {
+    let client = OpenAiCompatibleChatClient::new("gpt-5", "https://example.invalid", "");
+    let mut request = ChatRequest::new(
+        "gpt-5",
+        vec![Message::text(MessageRole::User, "a".repeat(8192))],
+    );
+    let body = client.to_openai_json(&request).unwrap();
+    assert!(body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none());
+    assert_eq!(body["messages"][0]["content"], "a".repeat(8192));
+    request.options.max_tokens = Some(43);
+    for id in ["gpt-5", "openai/gpt-5"] {
+        request.model = id.into();
+        let body = client.to_openai_json(&request).unwrap();
+        assert_eq!(body["max_completion_tokens"], 43);
+        assert!(body.get("max_tokens").is_none());
+    }
+    request.model = "deepseek-v4-flash".into();
+    assert_eq!(client.to_openai_json(&request).unwrap()["max_tokens"], 43);
+    request.options.max_tokens = None;
+    request.model = "claude-sonnet-4-6".into();
+    let client = AnthropicChatClient::new("custom", "https://example.invalid", "");
+    let expected = vv_llm::default_chat_backends()["anthropic"].models["claude-sonnet-4-6"]
+        .max_output_tokens
+        .unwrap();
+    assert_eq!(
+        client.to_anthropic_json(&request).unwrap()["max_tokens"],
+        expected
+    );
+    request.model = "custom".into();
+    assert!(client
+        .to_anthropic_json(&request)
+        .unwrap_err()
+        .to_string()
+        .contains("max_tokens"));
+    let client = client.with_max_output_tokens(32);
+    assert_eq!(
+        client.to_anthropic_json(&request).unwrap()["max_tokens"],
+        32
+    );
+    request.options.max_completion_tokens = Some(16);
+    assert_eq!(
+        client.to_anthropic_json(&request).unwrap()["max_tokens"],
+        16
+    );
+}
+
+#[tokio::test]
+async fn anthropic_plain_messages_reuse_connection_and_preserve_context_errors() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        for (status, body) in [
+            (
+                "200 OK",
+                r#"{"id":"m","model":"custom","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":8,"output_tokens":3,"cache_read_input_tokens":4}}"#,
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":{"type":"invalid_request_error","message":"context length exceeded"}}"#,
+            ),
+        ] {
+            let raw = read_http_request(&mut socket).await;
+            let data: serde_json::Value =
+                serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(data["max_tokens"], 80);
+            assert_eq!(
+                data["messages"][0]["content"][0]["text"],
+                "long".repeat(500)
+            );
+            let response=format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let settings=vv_llm::LlmSettings::from_json_str(&serde_json::json!({
+        "endpoints":[{"id":"loop","api_base":base,"api_key":"test"}],
+        "backends":{"anthropic":{"models":{"custom":{"id":"custom","endpoints":["loop"],"context_length":10,"max_output_tokens":80}}}}
+    }).to_string()).unwrap();
+    let client = create_chat_client_from_resolved(
+        settings
+            .resolve_chat_model(BackendType::Anthropic, "custom")
+            .unwrap(),
+    )
+    .unwrap();
+    let request = ChatRequest::new(
+        "custom",
+        vec![Message::text(MessageRole::User, "long".repeat(500))],
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let response = client.create_completion(request.clone()).await.unwrap();
+        assert_eq!(response.usage.unwrap().cache_read_input_tokens, Some(4));
+        let err = client.create_completion(request).await.unwrap_err();
+        assert_eq!(err.kind(), vv_llm::ErrorKind::ContextLength);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }

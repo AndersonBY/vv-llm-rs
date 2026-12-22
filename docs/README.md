@@ -26,7 +26,7 @@ These docs are the project knowledge base for `vv-llm-rs`. `AGENTS.md` is only t
 
 - Chat completions and normalized chat streaming.
 - OpenAI-compatible chat and embeddings through `async-openai`.
-- Anthropic direct Messages API through the `anthropic` Rust SDK.
+- Anthropic direct Messages API over a reusable reqwest client.
 - Anthropic on AWS Bedrock through Bedrock Converse.
 - OpenAI-compatible Gemini models on Vertex AI with Google access-token exchange.
 - Custom JSON HTTP rerank APIs.

@@ -40,6 +40,7 @@ fn adapters_preserve_defaults_and_map_explicit_effort() {
         .with_capabilities(capabilities.clone())
         .with_capability_policy(CapabilityPolicy::Strict);
     let anthropic = AnthropicChatClient::new("model", "https://example.invalid", "test-key")
+        .with_max_output_tokens(4096)
         .with_capabilities(capabilities)
         .with_capability_policy(CapabilityPolicy::Strict);
     let mut request = ChatRequest::new("model", vec![]);
@@ -178,6 +179,7 @@ fn adapters_reject_model_overrides_and_merge_thinking_fields() {
     let openai = OpenAiCompatibleChatClient::new("model", "https://example.invalid", "test-key")
         .with_capability_policy(CapabilityPolicy::Passthrough);
     let anthropic = AnthropicChatClient::new("model", "https://example.invalid", "test-key")
+        .with_max_output_tokens(4096)
         .with_capability_policy(CapabilityPolicy::Passthrough);
     let mut request = ChatRequest::new("model", vec![]);
     request.extra_body = json!({"model": "other"});
