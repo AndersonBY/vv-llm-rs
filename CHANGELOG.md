@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.15 - 2026-12-22
+
+- Add `qwen4-max` and `qwen4-35b-a3b` through shared contract 1.3.14 (catalog revision 33).
+
 ## 0.8.14 - 2026-12-17
 
 - Add `gpt-6.3-astra` through shared contract 1.3.13 (catalog revision 31).

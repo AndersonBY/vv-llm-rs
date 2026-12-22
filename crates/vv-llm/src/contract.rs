@@ -1,20 +1,20 @@
 //! Metadata and embedded artifacts for the language-neutral vv-llm contract.
 //!
-//! The contract files are vendored under `contract/v1.3.13` and verified by
+//! The contract files are vendored under `contract/v1.3.14` and verified by
 //! `scripts/sync_contract.py`. Runtime consumers can inspect the pinned
 //! metadata without needing to locate files on disk.
 
 /// Contract release represented by the vendored artifact tree.
-pub const CONTRACT_VERSION: &str = "1.3.13";
+pub const CONTRACT_VERSION: &str = "1.3.14";
 /// Version of the language-neutral JSON schemas in this contract release.
 pub const CONTRACT_SCHEMA_VERSION: u32 = 2;
 /// Version of the deterministic protocol/settings fixtures in this release.
 pub const CONTRACT_FIXTURE_VERSION: u32 = 2;
 /// Revision of the default model catalog in this release.
-pub const CONTRACT_CATALOG_REVISION: u32 = 32;
+pub const CONTRACT_CATALOG_REVISION: u32 = 33;
 /// SHA-256 pin for the exact consumer lock embedded in this crate.
 pub const CONTRACT_CONSUMER_LOCK_SHA256: &str =
-    "262cce119c046241d12eadf2ef6349769c2a534a7167d8e5c3a4431c87819f17";
+    "56bcbfddecf1d1ce497d1fb9ab7b1daae4f735d3fad5c98a2de44f48dfcfeb9b";
 
 /// A compact, provider-neutral description of the vendored contract release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +34,12 @@ pub const CONTRACT_METADATA: ContractMetadata = ContractMetadata {
 };
 
 /// The vendored contract manifest, embedded for diagnostics and tooling.
-pub const CONTRACT_MANIFEST_JSON: &str = include_str!("../contract/v1.3.13/manifest.json");
+pub const CONTRACT_MANIFEST_JSON: &str = include_str!("../contract/v1.3.14/manifest.json");
 /// The vendored consumer lock, embedded for diagnostics and tooling.
 pub const CONTRACT_CONSUMER_LOCK_JSON: &str =
-    include_str!("../contract/v1.3.13/consumer-lock.v1.json");
+    include_str!("../contract/v1.3.14/consumer-lock.v1.json");
 /// The vendored artifact checksum index, embedded for diagnostics and tooling.
-pub const CONTRACT_CHECKSUMS: &str = include_str!("../contract/v1.3.13/checksums.sha256");
+pub const CONTRACT_CHECKSUMS: &str = include_str!("../contract/v1.3.14/checksums.sha256");
 
 /// Return metadata for the contract consumed by this crate.
 pub const fn contract_metadata() -> ContractMetadata {
